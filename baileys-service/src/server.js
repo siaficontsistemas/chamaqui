@@ -9,6 +9,7 @@ const {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   getContentType,
   jidNormalizedUser,
   useMultiFileAuthState,
@@ -499,6 +500,29 @@ async function forwardMessageEvent(session, sock, message, source, type = '') {
   await postWebhook(session, webhookPayload);
 }
 
+/**
+ * Resolves the WhatsApp Web protocol version to announce on connect.
+ *
+ * `fetchLatestBaileysVersion` reads a version pinned in the Baileys GitHub repo,
+ * which goes stale; WhatsApp then rejects the handshake with
+ * "405 Connection Failure" before any QR code is emitted. We prefer the live
+ * version published by web.whatsapp.com and only fall back to the repo value.
+ */
+async function resolveWaVersion() {
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    try {
+      const { version, isLatest } = await fetchLatestWaWebVersion({});
+      if (isLatest && Array.isArray(version)) {
+        return version;
+      }
+    } catch (error) {
+      logger.warn({ err: error }, 'Falha ao obter versão do WhatsApp Web; usando fallback.');
+    }
+  }
+  const { version } = await fetchLatestBaileysVersion();
+  return version;
+}
+
 async function openSocket(session) {
   if (session.connecting) {
     return;
@@ -511,9 +535,18 @@ async function openSocket(session) {
   session.lastError = '';
   session.status = session.connected ? session.status : 'CONNECTING';
 
-  await fs.mkdir(session.authDir, { recursive: true });
-  const { state, saveCreds } = await useMultiFileAuthState(session.authDir);
-  const { version } = await fetchLatestBaileysVersion();
+  let state;
+  let saveCreds;
+  let version;
+  try {
+    await fs.mkdir(session.authDir, { recursive: true });
+    ({ state, saveCreds } = await useMultiFileAuthState(session.authDir));
+    version = await resolveWaVersion();
+  } catch (error) {
+    // Without this reset, `connecting` stays true and every later /start is ignored.
+    session.connecting = false;
+    throw error;
+  }
 
   const sock = makeWASocket({
     auth: state,
