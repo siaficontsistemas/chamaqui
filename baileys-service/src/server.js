@@ -30,6 +30,9 @@ const DEFAULT_WEBHOOK_URL = (process.env.APP_WHATSAPP_WEBHOOK_URL || '').trim();
 const AUTH_ROOT = path.resolve(process.env.BAILEYS_AUTH_DIR || '/data/auth');
 const LOG_LEVEL = (process.env.BAILEYS_LOG_LEVEL || 'silent').trim();
 const logger = pino({ level: LOG_LEVEL || 'silent' });
+const RESTORE_ON_BOOT = (process.env.BAILEYS_RESTORE_ON_BOOT || 'true').trim().toLowerCase() !== 'false';
+const RESTORE_DELAY_MS = Number(process.env.BAILEYS_RESTORE_DELAY_MS || 1500);
+const SESSION_META_FILE = 'session-meta.json';
 
 const sessions = new Map();
 
@@ -661,7 +664,78 @@ async function startSession(sessionName, webhook, waitQrCode) {
     }
   }
 
+  await persistSessionMeta(session);
   return session;
+}
+
+/**
+ * Stores per-session settings next to the credentials so a restart can restore
+ * the session with the same webhook the backend registered on /start.
+ * Written after every start because resetSessionAuth wipes the auth folder.
+ */
+async function persistSessionMeta(session) {
+  try {
+    await fs.mkdir(session.authDir, { recursive: true });
+    await fs.writeFile(
+      path.join(session.authDir, SESSION_META_FILE),
+      JSON.stringify({ webhook: session.webhook || '', updatedAt: nowIso() }),
+    );
+  } catch (error) {
+    logger.warn({ err: error, session: session.name }, 'Falha ao salvar metadados da sessão.');
+  }
+}
+
+async function readJsonFile(filePath) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A session folder is only worth restoring if it holds credentials of a device
+ * that finished pairing (`creds.me` is set once the QR code is scanned).
+ * Folders with unscanned QR state would just reopen an unread QR loop.
+ */
+async function isPairedSessionDir(authDir) {
+  const creds = await readJsonFile(path.join(authDir, 'creds.json'));
+  return Boolean(creds?.me?.id);
+}
+
+/**
+ * Sessions live only in memory, so after a restart (deploy, crash) every
+ * company stayed disconnected until someone clicked "Iniciar conexão".
+ * Reopen every paired session found in AUTH_ROOT, one at a time.
+ */
+async function restoreSessionsOnBoot() {
+  let entries;
+  try {
+    entries = await fs.readdir(AUTH_ROOT, { withFileTypes: true });
+  } catch (error) {
+    logger.error({ err: error }, 'Falha ao listar sessões salvas para restauração.');
+    return;
+  }
+
+  const candidates = entries
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith('helpdesk-company-'))
+    .map((entry) => entry.name);
+
+  for (const sessionName of candidates) {
+    const authDir = path.join(AUTH_ROOT, sessionName);
+    if (!(await isPairedSessionDir(authDir))) {
+      continue;
+    }
+
+    const meta = await readJsonFile(path.join(authDir, SESSION_META_FILE));
+    try {
+      await startSession(sessionName, String(meta?.webhook || '').trim(), false);
+      logger.info({ session: sessionName }, 'Sessão restaurada no boot.');
+    } catch (error) {
+      logger.error({ err: error, session: sessionName }, 'Falha ao restaurar sessão no boot.');
+    }
+    await new Promise((resolve) => setTimeout(resolve, RESTORE_DELAY_MS));
+  }
 }
 
 function requireApiKey(req, res, next) {
@@ -797,4 +871,10 @@ app.post('/sessions/:session/messages', async (req, res) => {
 app.listen(PORT, async () => {
   await fs.mkdir(AUTH_ROOT, { recursive: true });
   logger.info({ port: PORT }, 'Baileys service iniciado');
+  if (RESTORE_ON_BOOT) {
+    // Not awaited by callers: the HTTP server is already accepting requests.
+    restoreSessionsOnBoot().catch((error) => {
+      logger.error({ err: error }, 'Falha inesperada na restauração de sessões.');
+    });
+  }
 });
