@@ -17,10 +17,11 @@ public interface TicketMessageRepository extends JpaRepository<TicketMessage, UU
 	@EntityGraph(attributePaths = {"author", "ticket", "ticket.requester", "ticket.requester.companyOwner"})
 	List<TicketMessage> findByAuthorIdOrderByCreatedAtDesc(UUID authorId);
 
-	@EntityGraph(attributePaths = {"author", "author.roles", "ticket"})
+	// No author.roles here: a collection fetch + findFirst makes Hibernate load every message and page in memory (HHH90003004).
+	@EntityGraph(attributePaths = {"author", "ticket"})
 	Optional<TicketMessage> findFirstByTicketIdOrderByCreatedAtAsc(UUID ticketId);
 
-	@EntityGraph(attributePaths = {"author", "author.roles", "ticket"})
+	@EntityGraph(attributePaths = {"author", "ticket"})
 	Optional<TicketMessage> findFirstByTicketIdOrderByCreatedAtDesc(UUID ticketId);
 
 	Optional<TicketMessage> findFirstByTicketIdAndWhatsappMessageId(UUID ticketId, String whatsappMessageId);
